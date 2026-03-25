@@ -1,27 +1,18 @@
 # =============================================================
 # ESPHome Fancoil Controller — Athom 4CH ESP32 Relay Board
-# Version: 1.1.0
+# Version: 1.2.0
 # =============================================================
-# Relay 1 (GPIO27) = Fan Speed 1 (Low)
-# Relay 2 (GPIO14) = Fan Speed 2 (Medium)
-# Relay 3 (GPIO12) = Fan Speed 3 (High)
-# Relay 4 (GPIO13) = Valve (on/off)
-#
-# Button 1 (GPIO36) = Set speed 1 (Low)
-# Button 2 (GPIO39) = Set speed 2 (Medium)
-# Button 3 (GPIO34) = Set speed 3 (High)
-# Button 4 (GPIO35) = Toggle valve / fan on/off
-#
-# INTERLOCKING: Only one speed relay is ever ON at a time.
-#               All relays switch OFF before the new one turns ON
-#               (break-before-make) to protect the fan motor.
-#
-# USAGE: Do not use this file directly. Each device includes
-#        this file via !include and overrides name/room only.
+# KEY CHANGE vs 1.1.0:
+# Relay control is now handled exclusively by the 'apply_fan_speed'
+# script (mode: restart). on_turn_on and on_speed_set both call
+# this script. mode: restart means any rapid-fire command from HA
+# cancels the in-progress 50 ms break-before-make delay and restarts
+# with the latest speed value — eliminating the race condition where
+# two concurrent on_speed_set events could leave multiple relays ON.
 # =============================================================
 
 substitutions:
-  config_version: "1.1.0"
+  config_version: "1.2.0"
 
 esphome:
   name: "${name}"
@@ -41,25 +32,22 @@ esp32:
 preferences:
   flash_write_interval: 5min
 
-# --- Logging -----------------------------------------------
 logger:
   baud_rate: 115200
   level: DEBUG
 
-# --- Network -----------------------------------------------
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
   fast_connect: false
-  ap:
-    ssid: "${name}-fallback"
-    password: !secret fallback_password
+
+ap:
+  ssid: "${name}-fallback"
+  password: !secret fallback_password
 
 captive_portal:
-
 mdns:
   disabled: false
-
 web_server:
   port: 80
 
@@ -71,7 +59,7 @@ ota:
   - platform: esphome
     password: !secret ota_password
 
-# --- Relays (internal — controlled by the fan component) ---
+# --- Relays (internal — ONLY ever touched by apply_fan_speed) --
 switch:
   - platform: gpio
     pin: GPIO27
@@ -101,8 +89,27 @@ switch:
     internal: true
     restore_mode: ALWAYS_OFF
 
+# --- Single script owns all relay switching --------------------
+# mode: restart — a new command cancels the in-progress 50 ms
+# delay and restarts fresh, so only the latest speed wins.
+script:
+  - id: apply_fan_speed
+    mode: restart
+    then:
+      - lambda: |-
+          id(relay_speed1).turn_off();
+          id(relay_speed2).turn_off();
+          id(relay_speed3).turn_off();
+      - delay: 50ms
+      - lambda: |-
+          if (!id(fancoil).state) return;   // fan turned off during delay
+          int spd = id(fancoil).speed;
+          if (spd <= 0) spd = 1;            // safety default
+          if      (spd == 1) id(relay_speed1).turn_on();
+          else if (spd == 2) id(relay_speed2).turn_on();
+          else if (spd == 3) id(relay_speed3).turn_on();
 
-# --- Fan component (appears in Home Assistant) -------------
+# --- Fan component ---------------------------------------------
 fan:
   - platform: template
     name: "Fancoil"
@@ -113,48 +120,31 @@ fan:
     restore_mode: ALWAYS_OFF
 
     on_turn_on:
-      # Open the valve and default to speed 1 if no speed is set
+      # Open valve, then let apply_fan_speed handle the relay.
+      # Do NOT call set_speed() here — that fires on_speed_set
+      # and creates a second concurrent relay sequence.
       - switch.turn_on: relay_valve
-      - lambda: |-
-          if (id(fancoil).speed == 0) {
-            auto call = id(fancoil).make_call();
-            call.set_speed(1);
-            call.perform();
-          }
+      - script.execute: apply_fan_speed
 
     on_turn_off:
-      # Turn off all speed relays and close the valve
+      # Cancel any pending relay sequence first, then shut down.
+      - script.stop: apply_fan_speed
       - switch.turn_off: relay_speed1
       - switch.turn_off: relay_speed2
       - switch.turn_off: relay_speed3
       - switch.turn_off: relay_valve
 
     on_speed_set:
-      then:
-        - lambda: |-
-            // Turn all speed relays OFF first (break-before-make)
-            id(relay_speed1).turn_off();
-            id(relay_speed2).turn_off();
-            id(relay_speed3).turn_off();
-        # Small delay to ensure relays are fully open before closing new one
-        - delay: 50ms
-        - lambda: |-
-            int spd = id(fancoil).speed;
-            if (id(fancoil).state) {
-              // Ensure valve is open
-              id(relay_valve).turn_on();
-              if (spd == 1) id(relay_speed1).turn_on();
-              else if (spd == 2) id(relay_speed2).turn_on();
-              else if (spd == 3) id(relay_speed3).turn_on();
-            }
+      # Speed changed — restart the sequencing script with
+      # the new speed value.
+      - script.execute: apply_fan_speed
 
-# --- Physical buttons --------------------------------------
+# --- Physical buttons ------------------------------------------
 binary_sensor:
   - platform: status
     name: "Status"
     entity_category: "diagnostic"
 
-  # Button 1 — Speed 1 (Low)
   - platform: gpio
     pin:
       number: GPIO36
@@ -175,7 +165,6 @@ binary_sensor:
         then:
           - button.press: factory_reset_btn
 
-  # Button 2 — Speed 2 (Medium)
   - platform: gpio
     pin:
       number: GPIO39
@@ -189,7 +178,6 @@ binary_sensor:
             id: fancoil
             speed: 2
 
-  # Button 3 — Speed 3 (High)
   - platform: gpio
     pin:
       number: GPIO34
@@ -203,7 +191,6 @@ binary_sensor:
             id: fancoil
             speed: 3
 
-  # Button 4 — Toggle fan on/off (valve)
   - platform: gpio
     pin:
       number: GPIO35
@@ -215,7 +202,7 @@ binary_sensor:
       then:
         - fan.toggle: fancoil
 
-# --- Diagnostics -------------------------------------------
+# --- Diagnostics -----------------------------------------------
 sensor:
   - platform: uptime
     name: "Uptime"
@@ -241,12 +228,10 @@ button:
   - platform: restart
     name: "Restart"
     entity_category: "config"
-
   - platform: factory_reset
     name: "Factory Reset"
     id: factory_reset_btn
     entity_category: "config"
-
   - platform: safe_mode
     name: "Safe Mode"
     entity_category: "config"
@@ -283,7 +268,6 @@ text_sensor:
     icon: mdi:clock
     entity_category: "diagnostic"
 
-# --- Time (synced from Home Assistant, no internet needed) ---
 time:
   - platform: homeassistant
     id: ha_time
